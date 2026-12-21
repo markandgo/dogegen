@@ -9,6 +9,7 @@
 #include <sdkddkver.h>
 #include <windows.h>
 #include <d3d11_4.h>
+#include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <dwmapi.h>
 #include <sstream>
@@ -100,7 +101,7 @@ char shaders[] = STRINGIFY(
         const float c2 = (2413.0f / 4096.0f) * 32.0f;
         const float c3 = (2392.0f / 4096.0f) * 32.0f;
         float3 y = pow(max(lin, 1e-12f), m1) * step(1e-12f, lin);
-        return pow((c1 + c2 * y) / (1.0f + c3 * y), m2);
+        return pow((c1 + c2 * y) / (1.0f + c3 * y), m2) * step(1e-12f, lin);
     }
 
     float bt2390_eetf(float e1)
@@ -113,6 +114,7 @@ char shaders[] = STRINGIFY(
             e2 = (2.0f * t3 - 3.0f * t2 + 1.0f) * kneePoint
                + (t3 - 2.0f * t2 + t) * (1.0f - kneePoint)
                + (-2.0f * t3 + 3.0f * t2) * maxLum;
+            e2 = min(e2, maxLum);
         }
         return e2;
     }
@@ -224,9 +226,9 @@ DXGI_FORMAT format;
 bool hdr;
 unsigned int flicker;
 
-bool setMetadata;
-DXGI_HDR_METADATA_HDR10 *metadata;
-int clampMaxNits = -1;
+bool setToneMap;
+bool autoDisplayPeak = false;
+int targetMaxNits = -1;
 int masterMaxNits = -1;
 
 // SMPTE ST 2084 PQ OETF: converts absolute luminance in nits [0, 10000] to normalized PQ code [0, 1]
@@ -1347,37 +1349,60 @@ void InputReader(char *cmds[], int num_cmds) {
                 debug.store(tmp, std::memory_order_release);
                 print_ok = true;
             }
-        } else if (command_type == "maxcll") {
-            int maxCLL;
-            if (!(ss >> maxCLL) || maxCLL < -1 || maxCLL > 10000) {
-                std::cout << "error: must specify value between -1 and 10000" << std::endl;
+        } else if (command_type == "tonemap") {
+            std::string firstArg;
+            if (!(ss >> firstArg)) {
+                std::cout << "error: usage: tonemap <off | auto [masterPeak] | target [masterPeak]>" << std::endl;
                 continue;
             }
-            if (maxCLL != -1) {
-                unsigned maxFALL = 0, maxDML = 0;
-                if (!(ss >> maxFALL) && ss.eof() && maxFALL != UINT_MAX) {
-                    maxFALL = maxDML = maxCLL;
-                } else {
-                    if (maxFALL > 10000) {
-                        std::cout << "error: must specify value between 0 and 10000" << std::endl;
-                        continue;
-                    }
-                    if (!(ss >> maxDML) || maxDML > 10000) {
-                        std::cout << "error: must specify value between 0 and 10000" << std::endl;
-                        continue;
-                    }
+            if (firstArg == "off") {
+                std::string extra;
+                if (ss >> extra) {
+                    std::cout << "error: usage: tonemap <off | auto [masterPeak] | target [masterPeak]>" << std::endl;
+                    continue;
                 }
-                metadata = new DXGI_HDR_METADATA_HDR10{};
-                metadata->MaxMasteringLuminance = maxDML;
-                metadata->MaxContentLightLevel = maxCLL;
-                metadata->MaxFrameAverageLightLevel = maxFALL;
-                clampMaxNits = maxCLL;
-                masterMaxNits = static_cast<int>(maxDML);
-            } else {
-                clampMaxNits = -1;
+                autoDisplayPeak = false;
+                targetMaxNits = -1;
                 masterMaxNits = -1;
+            } else if (firstArg == "auto") {
+                int masterPeak = 10000;
+                if (ss >> masterPeak) {
+                    std::string extra;
+                    if (masterPeak < 1 || masterPeak > 10000 || (ss >> extra)) {
+                        std::cout << "error: masterPeak must be between 1 and 10000" << std::endl;
+                        continue;
+                    }
+                } else if (!ss.eof()) {
+                    std::cout << "error: masterPeak must be between 1 and 10000" << std::endl;
+                    continue;
+                }
+                autoDisplayPeak = true;
+                targetMaxNits = -1;
+                masterMaxNits = masterPeak;
+            } else {
+                std::istringstream firstSs(firstArg);
+                int target = 0;
+                char trailing = 0;
+                if (!(firstSs >> target) || (firstSs >> trailing) || target < 1 || target > 10000) {
+                    std::cout << "error: usage: tonemap <off | auto [masterPeak] | target [masterPeak]> (1-10000)" << std::endl;
+                    continue;
+                }
+                int masterPeak = target;
+                if (ss >> masterPeak) {
+                    std::string extra;
+                    if (masterPeak < 1 || masterPeak > 10000 || (ss >> extra)) {
+                        std::cout << "error: masterPeak must be between 1 and 10000" << std::endl;
+                        continue;
+                    }
+                } else if (!ss.eof()) {
+                    std::cout << "error: usage: tonemap <off | auto [masterPeak] | target [masterPeak]> (1-10000)" << std::endl;
+                    continue;
+                }
+                autoDisplayPeak = false;
+                targetMaxNits = target;
+                masterMaxNits = masterPeak;
             }
-            setMetadata = true;
+            setToneMap = true;
             print_ok = true;
             set_pending();
         } else if (command_type.rfind("pluge", 0) == 0) {
@@ -1445,8 +1470,36 @@ void updateColorSpace(IDXGISwapChain3 *swapChain) {
     if (hdr) {
         colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     }
-    HRESULT hResult = swapChain->SetColorSpace1(colorSpace);
-    assert(SUCCEEDED(hResult));
+    UINT colorSpaceSupport = 0;
+    HRESULT hResult = swapChain->CheckColorSpaceSupport(colorSpace, &colorSpaceSupport);
+    if (SUCCEEDED(hResult) && (colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+        hResult = swapChain->SetColorSpace1(colorSpace);
+        if (FAILED(hResult)) {
+            std::cerr << "warning: SetColorSpace1 failed (HRESULT 0x" << std::hex << hResult << std::dec << ")" << std::endl;
+        }
+    } else {
+        std::cerr << "warning: requested color space is not supported on this output" << std::endl;
+    }
+}
+
+float getDisplayMaxLuminance(IDXGISwapChain4 *swapChain) {
+    IDXGIOutput *output = nullptr;
+    if (FAILED(swapChain->GetContainingOutput(&output)) || !output) {
+        return 0.0f;
+    }
+    IDXGIOutput6 *output6 = nullptr;
+    float maxLuminance = 0.0f;
+    if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), (void **) &output6)) && output6) {
+        DXGI_OUTPUT_DESC1 desc1 = {};
+        if (SUCCEEDED(output6->GetDesc1(&desc1)) &&
+            desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+            desc1.MaxLuminance > 0.0f) {
+            maxLuminance = desc1.MaxLuminance;
+        }
+        output6->Release();
+    }
+    output->Release();
+    return maxLuminance;
 }
 
 int main(int argc, char *argv[]) {
@@ -1795,7 +1848,13 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        bool updateClamp = false;
+        static bool activeHdr = false;
+        static bool activeAutoDisplayPeak = false;
+        static int activeTargetMaxNits = -1;
+        static int activeMasterMaxNits = -1;
+        static float lastLoggedDisplayPeak = -1.0f;
+
+        bool updateToneMap = false;
 
         if (global_windowDidResize || doStuff && changedMode) {
             deviceContext->OMSetRenderTargets(0, 0, 0);
@@ -1816,40 +1875,63 @@ int main(int argc, char *argv[]) {
             d3d11FrameBuffer->Release();
 
             if (doStuff && changedMode) {
+                activeHdr = hdr;
                 updateColorSpace(d3d11SwapChain);
                 flicker = 0;
                 changedMode = false;
-                updateClamp = true;
+                updateToneMap = true;
+            } else if (activeAutoDisplayPeak) {
+                updateToneMap = true;
             }
 
             global_windowDidResize = false;
         }
 
-        if (doStuff && setMetadata) {
-            if (metadata) {
-                d3d11SwapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(*metadata), metadata);
-                delete metadata;
-                metadata = nullptr;
-            } else {
-                d3d11SwapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
-            }
-            setMetadata = false;
-            updateClamp = true;
+        if (doStuff && setToneMap) {
+            activeAutoDisplayPeak = autoDisplayPeak;
+            activeTargetMaxNits = targetMaxNits;
+            activeMasterMaxNits = masterMaxNits;
+            lastLoggedDisplayPeak = -1.0f;
+            setToneMap = false;
+            updateToneMap = true;
         }
 
-        if (updateClamp) {
+        if (updateToneMap) {
             float maxLum = 1.0f;
             float kneePoint = 1.0f;
             float srcMaxPQ = 1.0f;
             float kneePointPQ = 1.0f;
-            if (hdr && clampMaxNits > 0 && clampMaxNits < 10000) {
-                int srcNits = (masterMaxNits > 0) ? std::max(masterMaxNits, clampMaxNits) : 10000;
-                srcNits = std::min(srcNits, 10000);
-                srcMaxPQ = nits_to_pq(srcNits);
-                float tgtMaxPQ = nits_to_pq(clampMaxNits);
-                maxLum = tgtMaxPQ / srcMaxPQ;
-                kneePoint = std::max(0.0f, 1.5f * maxLum - 0.5f);
-                kneePointPQ = kneePoint * srcMaxPQ;
+            if (activeHdr) {
+                float targetNits = -1.0f;
+                if (activeAutoDisplayPeak) {
+                    float displayPeak = getDisplayMaxLuminance(d3d11SwapChain);
+                    if (displayPeak != lastLoggedDisplayPeak) {
+                        lastLoggedDisplayPeak = displayPeak;
+                        if (displayPeak > 0.0f) {
+                            std::cerr << "Using display MaxLuminance from IDXGIOutput6::GetDesc1: "
+                                      << displayPeak << " nits" << std::endl;
+                        } else {
+                            std::cerr << "warning: display MaxLuminance unavailable; BT.2390 tone mapping disabled"
+                                      << std::endl;
+                        }
+                    }
+                    if (displayPeak > 0.0f) {
+                        targetNits = displayPeak;
+                    }
+                } else if (activeTargetMaxNits > 0) {
+                    targetNits = static_cast<float>(activeTargetMaxNits);
+                }
+                if (targetNits > 0.0f && targetNits < 10000.0f) {
+                    float srcNits = (activeMasterMaxNits > 0)
+                                    ? std::max(static_cast<float>(activeMasterMaxNits), targetNits)
+                                    : 10000.0f;
+                    srcNits = std::min(srcNits, 10000.0f);
+                    srcMaxPQ = nits_to_pq(srcNits);
+                    float tgtMaxPQ = nits_to_pq(targetNits);
+                    maxLum = tgtMaxPQ / srcMaxPQ;
+                    kneePoint = std::max(0.0f, 1.5f * maxLum - 0.5f);
+                    kneePointPQ = kneePoint * srcMaxPQ;
+                }
             }
             PSParams params = {maxLum, kneePoint, srcMaxPQ, kneePointPQ};
             D3D11_MAPPED_SUBRESOURCE mapped;
