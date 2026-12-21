@@ -62,8 +62,8 @@ char shaders[] = STRINGIFY(
     {
         float maxLum;
         float kneePoint;
-        float minLum;
-        float _pad;
+        float srcMaxPQ;
+        float kneePointPQ;
     };
 
     float3 pq_eotf(float3 pq)
@@ -114,9 +114,7 @@ char shaders[] = STRINGIFY(
                + (t3 - 2.0f * t2 + t) * (1.0f - kneePoint)
                + (-2.0f * t3 + 3.0f * t2) * maxLum;
         }
-        float oneMinusE2 = 1.0f - e2;
-        float o2 = oneMinusE2 * oneMinusE2;
-        return e2 + minLum * (o2 * o2);
+        return e2;
     }
 
     float4 ps_main(float4 color : COL, nointerpolation float quant: COL1, nointerpolation float quantOffset: COL2) : SV_TARGET
@@ -125,11 +123,12 @@ char shaders[] = STRINGIFY(
         if (quant != 0) {
             outColor = floor((outColor - quantOffset) / quant) * quant + quantOffset;
         }
-        if (maxLum < 1.0f) {
+        if (kneePointPQ < 1.0f) {
             float3 pqIn = saturate(outColor.rgb);
             float maxPqIn = max(pqIn.r, max(pqIn.g, pqIn.b));
-            if (maxPqIn > kneePoint) {
-                float maxPqOut = bt2390_eetf(maxPqIn);
+            if (maxPqIn > kneePointPQ) {
+                float e1 = saturate(maxPqIn / max(srcMaxPQ, 1e-6f));
+                float maxPqOut = bt2390_eetf(e1) * srcMaxPQ;
                 float maxLinIn = pq_eotf_s(maxPqIn);
                 float maxLinOut = pq_eotf_s(maxPqOut);
                 float scale = (maxLinIn > 0.0f) ? (maxLinOut / maxLinIn) : 0.0f;
@@ -228,6 +227,7 @@ unsigned int flicker;
 bool setMetadata;
 DXGI_HDR_METADATA_HDR10 *metadata;
 int clampMaxNits = -1;
+int masterMaxNits = -1;
 
 // SMPTE ST 2084 PQ OETF: converts absolute luminance in nits [0, 10000] to normalized PQ code [0, 1]
 float nits_to_pq(double nits) {
@@ -1372,8 +1372,10 @@ void InputReader(char *cmds[], int num_cmds) {
                 metadata->MaxContentLightLevel = maxCLL;
                 metadata->MaxFrameAverageLightLevel = maxFALL;
                 clampMaxNits = maxCLL;
+                masterMaxNits = static_cast<int>(maxDML);
             } else {
                 clampMaxNits = -1;
+                masterMaxNits = -1;
             }
             setMetadata = true;
             print_ok = true;
@@ -1743,12 +1745,12 @@ int main(int argc, char *argv[]) {
     struct PSParams {
         float maxLum;
         float kneePoint;
-        float minLum;
-        float pad;
+        float srcMaxPQ;
+        float kneePointPQ;
     };
     ID3D11Buffer *psConstantBuffer;
     {
-        PSParams initParams = {1.0f, 1.0f, 0.0f, 0.0f};
+        PSParams initParams = {1.0f, 1.0f, 1.0f, 1.0f};
         D3D11_SUBRESOURCE_DATA initData = {};
         initData.pSysMem = &initParams;
 
@@ -1838,12 +1840,18 @@ int main(int argc, char *argv[]) {
         if (updateClamp) {
             float maxLum = 1.0f;
             float kneePoint = 1.0f;
-            float minLum = 0.0f;
+            float srcMaxPQ = 1.0f;
+            float kneePointPQ = 1.0f;
             if (hdr && clampMaxNits > 0 && clampMaxNits < 10000) {
-                maxLum = nits_to_pq(clampMaxNits);
+                int srcNits = (masterMaxNits > 0) ? std::max(masterMaxNits, clampMaxNits) : 10000;
+                srcNits = std::min(srcNits, 10000);
+                srcMaxPQ = nits_to_pq(srcNits);
+                float tgtMaxPQ = nits_to_pq(clampMaxNits);
+                maxLum = tgtMaxPQ / srcMaxPQ;
                 kneePoint = std::max(0.0f, 1.5f * maxLum - 0.5f);
+                kneePointPQ = kneePoint * srcMaxPQ;
             }
-            PSParams params = {maxLum, kneePoint, minLum, 0.0f};
+            PSParams params = {maxLum, kneePoint, srcMaxPQ, kneePointPQ};
             D3D11_MAPPED_SUBRESOURCE mapped;
             if (SUCCEEDED(deviceContext->Map(psConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                 memcpy(mapped.pData, &params, sizeof(params));
