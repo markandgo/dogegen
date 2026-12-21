@@ -58,12 +58,85 @@ char shaders[] = STRINGIFY(
         return output;
     }
 
+    cbuffer Params : register(b0)
+    {
+        float maxLum;
+        float kneePoint;
+        float minLum;
+        float _pad;
+    };
+
+    float3 pq_eotf(float3 pq)
+    {
+        const float invM1 = 16384.0f / 2610.0f;
+        const float invM2 = 4096.0f / (2523.0f * 128.0f);
+        const float c1 = 3424.0f / 4096.0f;
+        const float c2 = (2413.0f / 4096.0f) * 32.0f;
+        const float c3 = (2392.0f / 4096.0f) * 32.0f;
+        float3 p = pow(max(pq, 1e-12f), invM2) * step(1e-12f, pq);
+        float3 num = max(p - c1, 0.0f);
+        float3 den = max(c2 - c3 * p, 1e-6f);
+        return pow(max(num / den, 1e-12f), invM1) * step(1e-12f, num);
+    }
+
+    float pq_eotf_s(float pq)
+    {
+        const float invM1 = 16384.0f / 2610.0f;
+        const float invM2 = 4096.0f / (2523.0f * 128.0f);
+        const float c1 = 3424.0f / 4096.0f;
+        const float c2 = (2413.0f / 4096.0f) * 32.0f;
+        const float c3 = (2392.0f / 4096.0f) * 32.0f;
+        float p = pow(max(pq, 1e-12f), invM2) * step(1e-12f, pq);
+        float num = max(p - c1, 0.0f);
+        float den = max(c2 - c3 * p, 1e-6f);
+        return pow(max(num / den, 1e-12f), invM1) * step(1e-12f, num);
+    }
+
+    float3 pq_oetf(float3 lin)
+    {
+        const float m1 = 2610.0f / 16384.0f;
+        const float m2 = (2523.0f / 4096.0f) * 128.0f;
+        const float c1 = 3424.0f / 4096.0f;
+        const float c2 = (2413.0f / 4096.0f) * 32.0f;
+        const float c3 = (2392.0f / 4096.0f) * 32.0f;
+        float3 y = pow(max(lin, 1e-12f), m1) * step(1e-12f, lin);
+        return pow((c1 + c2 * y) / (1.0f + c3 * y), m2);
+    }
+
+    float bt2390_eetf(float e1)
+    {
+        float e2 = e1;
+        if (e1 > kneePoint) {
+            float t = (e1 - kneePoint) / max(1.0f - kneePoint, 1e-6f);
+            float t2 = t * t;
+            float t3 = t2 * t;
+            e2 = (2.0f * t3 - 3.0f * t2 + 1.0f) * kneePoint
+               + (t3 - 2.0f * t2 + t) * (1.0f - kneePoint)
+               + (-2.0f * t3 + 3.0f * t2) * maxLum;
+        }
+        float oneMinusE2 = 1.0f - e2;
+        float o2 = oneMinusE2 * oneMinusE2;
+        return e2 + minLum * (o2 * o2);
+    }
+
     float4 ps_main(float4 color : COL, nointerpolation float quant: COL1, nointerpolation float quantOffset: COL2) : SV_TARGET
     {
+        float4 outColor = color;
         if (quant != 0) {
-            return floor((color - quantOffset) / quant) * quant + quantOffset;
+            outColor = floor((outColor - quantOffset) / quant) * quant + quantOffset;
         }
-        return color;
+        if (maxLum < 1.0f) {
+            float3 pqIn = saturate(outColor.rgb);
+            float maxPqIn = max(pqIn.r, max(pqIn.g, pqIn.b));
+            if (maxPqIn > kneePoint) {
+                float maxPqOut = bt2390_eetf(maxPqIn);
+                float maxLinIn = pq_eotf_s(maxPqIn);
+                float maxLinOut = pq_eotf_s(maxPqOut);
+                float scale = (maxLinIn > 0.0f) ? (maxLinOut / maxLinIn) : 0.0f;
+                outColor.rgb = pq_oetf(pq_eotf(pqIn) * scale);
+            }
+        }
+        return outColor;
     }
 );
 
@@ -154,6 +227,24 @@ unsigned int flicker;
 
 bool setMetadata;
 DXGI_HDR_METADATA_HDR10 *metadata;
+int clampMaxNits = -1;
+
+// SMPTE ST 2084 PQ OETF: converts absolute luminance in nits [0, 10000] to normalized PQ code [0, 1]
+float nits_to_pq(double nits) {
+    if (nits <= 0.0) {
+        return 0.0f;
+    }
+    if (nits >= 10000.0) {
+        return 1.0f;
+    }
+    const double m1 = 2610.0 / 16384.0;
+    const double m2 = (2523.0 / 4096.0) * 128.0;
+    const double c1 = 3424.0 / 4096.0;
+    const double c2 = (2413.0 / 4096.0) * 32.0;
+    const double c3 = (2392.0 / 4096.0) * 32.0;
+    double y = std::pow(nits / 10000.0, m1);
+    return static_cast<float>(std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2));
+}
 
 std::mutex m;
 std::condition_variable cv;
@@ -1280,6 +1371,9 @@ void InputReader(char *cmds[], int num_cmds) {
                 metadata->MaxMasteringLuminance = maxDML;
                 metadata->MaxContentLightLevel = maxCLL;
                 metadata->MaxFrameAverageLightLevel = maxFALL;
+                clampMaxNits = maxCLL;
+            } else {
+                clampMaxNits = -1;
             }
             setMetadata = true;
             print_ok = true;
@@ -1645,6 +1739,29 @@ int main(int argc, char *argv[]) {
         assert(SUCCEEDED(hResult));
     }
 
+    // Create Pixel Shader Constant Buffer (for ITU-R BT.2390 EETF tone mapping)
+    struct PSParams {
+        float maxLum;
+        float kneePoint;
+        float minLum;
+        float pad;
+    };
+    ID3D11Buffer *psConstantBuffer;
+    {
+        PSParams initParams = {1.0f, 1.0f, 0.0f, 0.0f};
+        D3D11_SUBRESOURCE_DATA initData = {};
+        initData.pSysMem = &initParams;
+
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(PSParams);
+        cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+        HRESULT hResult = d3d11Device->CreateBuffer(&cbDesc, &initData, &psConstantBuffer);
+        assert(SUCCEEDED(hResult));
+    }
+
     auto frameLatencyWaitableObject = d3d11SwapChain->GetFrameLatencyWaitableObject();
 
     // Main Loop
@@ -1676,6 +1793,8 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        bool updateClamp = false;
+
         if (global_windowDidResize || doStuff && changedMode) {
             deviceContext->OMSetRenderTargets(0, 0, 0);
             d3d11FrameBufferView->Release();
@@ -1698,6 +1817,7 @@ int main(int argc, char *argv[]) {
                 updateColorSpace(d3d11SwapChain);
                 flicker = 0;
                 changedMode = false;
+                updateClamp = true;
             }
 
             global_windowDidResize = false;
@@ -1712,6 +1832,23 @@ int main(int argc, char *argv[]) {
                 d3d11SwapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
             }
             setMetadata = false;
+            updateClamp = true;
+        }
+
+        if (updateClamp) {
+            float maxLum = 1.0f;
+            float kneePoint = 1.0f;
+            float minLum = 0.0f;
+            if (hdr && clampMaxNits > 0 && clampMaxNits < 10000) {
+                maxLum = nits_to_pq(clampMaxNits);
+                kneePoint = std::max(0.0f, 1.5f * maxLum - 0.5f);
+            }
+            PSParams params = {maxLum, kneePoint, minLum, 0.0f};
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            if (SUCCEEDED(deviceContext->Map(psConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                memcpy(mapped.pData, &params, sizeof(params));
+                deviceContext->Unmap(psConstantBuffer, 0);
+            }
         }
 
         // example: draw -1 1 1 -1 0 0 0 256 256 256 0 0 0 256 256 256 1
@@ -1738,6 +1875,7 @@ int main(int argc, char *argv[]) {
 
         deviceContext->VSSetShader(vertexShader, nullptr, 0);
         deviceContext->PSSetShader(pixelShader, nullptr, 0);
+        deviceContext->PSSetConstantBuffers(0, 1, &psConstantBuffer);
 
         static unsigned int flickerCycle;
         static unsigned int flickerCounter;
