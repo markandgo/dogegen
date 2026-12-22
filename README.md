@@ -9,7 +9,7 @@ This is a minimal command-line test pattern generator for Windows 10/11 with sup
 
 Running the exe will give you two windows: A console window for entering commands (see below) and a D3D11 window for rendering patterns, which can be freely resized and switched into borderless fullscreen with Alt+Enter.
 
-For automation or creating shortcuts, commands can be supplied as command line arguments. Example: `dogegen.exe "maxcll 1000" "resolve_hdr 127.0.0.1"`
+For automation or creating shortcuts, commands can be supplied as command line arguments. Example: `dogegen.exe "tonemap 1000" "resolve_hdr 127.0.0.1"`
 
 ## Use with DisplayCAL
 
@@ -53,23 +53,18 @@ Optionally, an 8 bit RGB triplet can be specified, which will be displayed as a 
 pgen_hdr 100 100 100
 ```
 
-## Setting HDR metadata
+## HDR tone mapping
 
-If you require HDR peak luminance metadata (MaxCLL, MaxFALL and MaxDML) to be sent, you can enter the following command first:
-
-```
-maxcll 1000
-```
-
-The number is in nits and must be between 0 and 10000. Note that this uses the DXGI [SetHDRMetadata](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/nf-dxgi1_5-idxgiswapchain4-sethdrmetadata) function, which does not guarantee that the metadata is actually sent to the display. On my Windows 10 machine with an NVIDIA GPU, it seems to be sent whenever the TPG window is fullscreened.
-
-A value of `-1` unsets the metadata, though I don't know what the effect of that is supposed to be.
-
-For more granular control over the metadata, you can specify separate values for MaxCLL, MaxFALL and MaxDML:
+In line with [Microsoft's HDR guidance](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range), deprecated `SetHDRMetaData` calls have been removed. Instead, the `tonemap` command applies **ITU-R BT.2390** EETF tone mapping directly in the pixel shader when in HDR mode (bypassed in SDR mode), scaling linear `maxRGB` to preserve hue and saturation so no channel exceeds the target peak.
 
 ```
-maxcll 1000 200 4000
+tonemap <off | auto [masterPeak] | target [masterPeak]>
 ```
+
+* `tonemap off` disables tone mapping (1:1 passthrough—recommended when profiling a display's native HDR response).
+* `tonemap 1000` sets both target peak and `masterPeak` to `1000` nits (`1`–`10000`). Patches at or below `1000` nits pass through 1:1 with no roll-off, and brighter patches are capped at `1000` nits in linear `maxRGB`.
+* `tonemap 600 1000` sets a separate target peak (`600` nits) and mastering peak (`1000` nits), applying the BT.2390 Hermite spline roll-off from `masterPeak` down to `target`. Values of `masterPeak` below `target` are clamped up to `target`.
+* `tonemap auto` (or `tonemap auto 4000`) queries the display's reported `MaxLuminance` via `IDXGIOutput6::GetDesc1` as the target peak and rolls off from `masterPeak` (defaults to `10000` nits). It re-queries on mode switches and window resizes (not move-only drags across monitors without resizing), and disables tone mapping with a warning if Windows does not report a valid HDR peak luminance.
 
 ## Manual pattern generation
 
