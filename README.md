@@ -55,16 +55,16 @@ pgen_hdr 100 100 100
 
 ## HDR tone mapping
 
-Following [Microsoft's HDR guidance](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range), the `tonemap` command applies **ITU-R BT.2390** EETF tone mapping directly in the pixel shader when in HDR mode (bypassed in SDR mode), scaling linear `maxRGB` to preserve hue and saturation so no channel exceeds the target peak.
+Following [Microsoft's HDR guidance](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range), the `tonemap` command applies **ITU-R BT.2390** EETF tone mapping directly in the pixel shader when in HDR mode (bypassed in SDR mode). Pixels preserve hue and saturation while keeping every channel at or below the target peak.
 
 ```
 tonemap <off | auto [masterPeak] | target [masterPeak]>
 ```
 
 * `tonemap off` disables tone mapping (1:1 passthrough—recommended when profiling a display's native HDR response).
-* `tonemap 1000` sets both target peak and `masterPeak` to `1000` nits (`1`–`10000`). Patches at or below `1000` nits pass through 1:1 with no roll-off, and brighter patches are capped at `1000` nits in linear `maxRGB`.
-* `tonemap 600 1000` sets a separate target peak (`600` nits) and mastering peak (`1000` nits), applying the BT.2390 Hermite spline roll-off from `masterPeak` down to `target`. Values of `masterPeak` below `target` are clamped up to `target`.
-* `tonemap auto` (or `tonemap auto 4000`) queries the display's reported `MaxLuminance` via `IDXGIOutput6::GetDesc1` as the target peak and rolls off from `masterPeak` (defaults to `10000` nits). It re-queries on mode switches and window resizes (not move-only drags across monitors without resizing), and disables tone mapping with a warning if Windows does not report a valid HDR peak luminance.
+* `tonemap 1000` sets both `target` and `masterPeak` to `1000` nits (`1`–`10000`). Patches at or below `1000` nits pass through 1:1 with no roll-off, and brighter patches are scaled down proportionally so their brightest channel caps at `1000` nits.
+* `tonemap 600 1000` sets a separate `target` (`600` nits) and `masterPeak` (`1000` nits), applying the BT.2390 Hermite spline roll-off from `masterPeak` down to `target`. Values of `masterPeak` below `target` are clamped up to `target`.
+* `tonemap auto` (or `tonemap auto 4000`) queries the display's reported `MaxLuminance` via `IDXGIOutput6::GetDesc1` as the `target` peak and rolls off from `masterPeak` (defaults to `10000` nits). It re-queries on mode switches and window resizes (not move-only drags across monitors without resizing), and disables tone mapping with a warning if Windows does not report a valid HDR peak luminance.
 
 ## Manual pattern generation
 
