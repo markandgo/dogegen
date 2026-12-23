@@ -55,7 +55,7 @@ pgen_hdr 100 100 100
 
 ## HDR tone mapping
 
-In line with [Microsoft's HDR guidance](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range), deprecated `SetHDRMetaData` calls have been removed. Instead, the `tonemap` command applies **ITU-R BT.2390** EETF tone mapping directly in the pixel shader when in HDR mode (bypassed in SDR mode), scaling linear `maxRGB` to preserve hue and saturation so no channel exceeds the target peak.
+Following [Microsoft's HDR guidance](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range), the `tonemap` command applies **ITU-R BT.2390** EETF tone mapping directly in the pixel shader when in HDR mode (bypassed in SDR mode), scaling linear `maxRGB` to preserve hue and saturation so no channel exceeds the target peak.
 
 ```
 tonemap <off | auto [masterPeak] | target [masterPeak]>

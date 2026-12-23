@@ -1908,10 +1908,10 @@ int main(int argc, char *argv[]) {
                     if (displayPeak != lastLoggedDisplayPeak) {
                         lastLoggedDisplayPeak = displayPeak;
                         if (displayPeak > 0.0f) {
-                            std::cerr << "Using display MaxLuminance from IDXGIOutput6::GetDesc1: "
+                            std::cerr << "Using detected display peak: "
                                       << displayPeak << " nits" << std::endl;
                         } else {
-                            std::cerr << "warning: display MaxLuminance unavailable; BT.2390 tone mapping disabled"
+                            std::cerr << "warning: could not detect display peak; tone mapping disabled"
                                       << std::endl;
                         }
                     }
